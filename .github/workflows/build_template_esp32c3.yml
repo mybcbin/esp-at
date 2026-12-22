@@ -2,6 +2,7 @@ name: Reusable esp32c3-at workflow template
 
 on:
   workflow_call:
+    # parameters from upstream workflow
     inputs:
       module_name:
         required: true
@@ -15,6 +16,7 @@ on:
       enable_at_debug:
         required: false
         type: boolean
+    # parameters from upstream inherit
     secrets:
       AT_OTA_TOKEN_ESP32C3_MINI:
         required: false
@@ -28,24 +30,30 @@ jobs:
       SILENCE: 0
     steps:
     - uses: actions/checkout@v4.2.0
+
     - uses: actions/setup-python@v5.3.0
       with:
         python-version: '3.10'
+
     - name: Set up environment variables
       run: |
         source .github/workflows/utils.sh && setup_env_variables
+
     - name: Enable all Wi-Fi features
       if: ${{ inputs.enable_all_wifi_features == true }}
       run: |
         source .github/workflows/utils.sh && enable_all_wifi_cmds
+
     - name: Enable AT debug log
       if: ${{ inputs.enable_at_debug == true }}
       run: |
         source .github/workflows/utils.sh && enable_at_debug
+
     - name: Enlarge app partition size
       if: ${{ inputs.enable_all_wifi_features == true || inputs.enable_at_debug == true }}
       run: |
         source .github/workflows/utils.sh && enlarge_app_partition
+
     - name: Set up OTA tokens
       run: |
         cd components/at/private_include
@@ -54,29 +62,44 @@ jobs:
         echo -e "#define CONFIG_ESP_AT_OTA_TOKEN_ESP32C3_MINI \"${{ secrets.AT_OTA_TOKEN_ESP32C3_MINI }}\"" >> at_ota_token.h
         echo -e "#define CONFIG_ESP_AT_OTA_SSL_TOKEN_ESP32C3_MINI \"${{ secrets.AT_OTA_TOKEN_ESP32C3_MINI }}\"" >> at_ota_token.h
         cd -
+
     - name: Install compilation environment
       run: |
         ./build.py install
 
-    # ===== 新增：第一次编译，目的之一是让 build.py 把 esp-idf 克隆出来 =====
+    # ===== 第一次编译：主要目的是让 build.py 把 esp-idf 克隆出来 =====
     - name: Compile (initial, to fetch esp-idf)
       run: |
         ./build.py build
 
-    # ===== 新增：隐藏 1800/1801 =====
+    # ===== 打补丁：隐藏 GAP(0x1800) / GATT(0x1801) 服务 =====
     - name: Patch esp-idf to hide GAP(1800)/GATT(1801) services
       run: |
         set -e
-        BT=esp-idf/components/bt/stack
-        echo "== before =="
-        grep -n "attr_db_init" $BT/gap/gap_api.c $BT/gatt/gatt_api.c || true
-        # 注释 1800(GAP) 与 1801(GATT) 的注册调用（兼容 gatt_attr_db_init / gatt_profile_db_init 两种命名）
-        sed -i -E 's#^([[:space:]]*)gap_attr_db_init\(\);#\1// gap_attr_db_init(); // hide 0x1800#' $BT/gap/gap_api.c
-        sed -i -E 's#^([[:space:]]*)(gatt_attr_db_init|gatt_profile_db_init)\(\);#\1// \2(); // hide 0x1801#' $BT/gatt/gatt_api.c
-        echo "== after =="
-        grep -n "attr_db_init" $BT/gap/gap_api.c $BT/gatt/gatt_api.c || true
+        GAP=esp-idf/components/bt/host/bluedroid/stack/gap/gap_api.c
+        GATT=esp-idf/components/bt/host/bluedroid/stack/gatt/gatt_main.c
 
-    # ===== 改：带补丁增量重编（只重编 bt 两个文件+重链接，很快）=====
+        echo "== check files =="
+        ls -l "$GAP" "$GATT"
+
+        echo "== before =="
+        grep -n "attr_db_init" "$GAP" "$GATT" || true
+
+        # 注释 1800(GAP)：gap_attr_db_init();
+        sed -i -E 's#^([[:space:]]*)gap_attr_db_init\(\);#\1// gap_attr_db_init(); // hide 0x1800#' "$GAP"
+        # 注释 1801(GATT)：兼容 gatt_attr_db_init / gatt_profile_db_init 两种命名
+        sed -i -E 's#^([[:space:]]*)(gatt_attr_db_init|gatt_profile_db_init)\(\);#\1// \2(); // hide 0x1801#' "$GATT"
+
+        echo "== after (expect both lines commented with //) =="
+        grep -n "attr_db_init" "$GAP" "$GATT" || true
+
+        # 校验：至少 gap 那行必须被注释掉，否则判定失败
+        if grep -Eq '^[[:space:]]*gap_attr_db_init\(\);' "$GAP"; then
+          echo "::error::gap_attr_db_init() not commented, patch failed"
+          exit 1
+        fi
+
+    # ===== 带补丁增量重编（只重编改动的 bt 文件 + 重链接，较快）=====
     - name: Rebuild with patch
       run: |
         ./build.py build
