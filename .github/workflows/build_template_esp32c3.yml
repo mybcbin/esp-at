@@ -2,7 +2,6 @@ name: Reusable esp32c3-at workflow template
 
 on:
   workflow_call:
-    # parameters from upstream workflow
     inputs:
       module_name:
         required: true
@@ -16,7 +15,6 @@ on:
       enable_at_debug:
         required: false
         type: boolean
-    # parameters from upstream inherit
     secrets:
       AT_OTA_TOKEN_ESP32C3_MINI:
         required: false
@@ -59,9 +57,30 @@ jobs:
     - name: Install compilation environment
       run: |
         ./build.py install
-    - name: Compile
+
+    # ===== 新增：第一次编译，目的之一是让 build.py 把 esp-idf 克隆出来 =====
+    - name: Compile (initial, to fetch esp-idf)
       run: |
         ./build.py build
+
+    # ===== 新增：隐藏 1800/1801 =====
+    - name: Patch esp-idf to hide GAP(1800)/GATT(1801) services
+      run: |
+        set -e
+        BT=esp-idf/components/bt/stack
+        echo "== before =="
+        grep -n "attr_db_init" $BT/gap/gap_api.c $BT/gatt/gatt_api.c || true
+        # 注释 1800(GAP) 与 1801(GATT) 的注册调用（兼容 gatt_attr_db_init / gatt_profile_db_init 两种命名）
+        sed -i -E 's#^([[:space:]]*)gap_attr_db_init\(\);#\1// gap_attr_db_init(); // hide 0x1800#' $BT/gap/gap_api.c
+        sed -i -E 's#^([[:space:]]*)(gatt_attr_db_init|gatt_profile_db_init)\(\);#\1// \2(); // hide 0x1801#' $BT/gatt/gatt_api.c
+        echo "== after =="
+        grep -n "attr_db_init" $BT/gap/gap_api.c $BT/gatt/gatt_api.c || true
+
+    # ===== 改：带补丁增量重编（只重编 bt 两个文件+重链接，很快）=====
+    - name: Rebuild with patch
+      run: |
+        ./build.py build
+
     - name: Upload artifacts
       uses: actions/upload-artifact@v4.4.3
       with:
